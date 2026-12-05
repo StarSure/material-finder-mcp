@@ -1,0 +1,16 @@
+[
+  {
+    "title": "示例：五年级上册数学期末模拟卷（人教版）",
+    "grade": 5,
+    "subject": "数学",
+    "semester": "上册",
+    "edition": "人教版",
+    "kind": "期末卷",
+    "has_answers": true,
+    "keywords": ["期末", "模拟卷", "复习"],
+    "share_url": "https://example.invalid/fifth-grade-exam",
+    "folder": "五年级 / 数学 / 期末复习",
+    "approved": true,
+    "status": "demo"
+  }
+]
