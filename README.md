@@ -25,7 +25,7 @@ python3 -m venv .venv
 
 1. 选择已确认可对外分享的资料，填写百度网盘、夸克网盘或阿里云盘的标准分享地址。每个合集可复用一个链接，具体位置填分享页内的相对目录 `folder`。
 2. 按 `catalog.example.json` 的字段在工作目录之外建立真实 JSON 文件。确认链接可打开后填 `approved: true`、`status: "active"` 和 `verified_on: "YYYY-MM-DD"`。临时链接有已知到期日时填 `expires_on`。失效后将 `status` 改为 `expired`。
-3. 使用 `MATERIAL_CATALOG=/path/to/private-catalog.json .venv/bin/python server.py` 启动。服务每次查询重新读取目录，更新时可写到临时文件再替换。工具只返回资料名称、适用条件、公开分享地址、分享页目录、提取码和核验日期。目录包含最近人工核验日期，查询时不访问网盘。
+3. 使用 `MATERIAL_CATALOG=/path/to/private-catalog.json .venv/bin/python server.py` 启动。服务每次查询重新读取目录，更新时可写到临时文件再替换。工具只返回资料名称、适用条件、公开分享地址、分享页目录、提取码和核验日期。搜索同时查询在线资料索引。夸克分享通过文件列表检查，返回待核验状态时需再核对。
 
 ## 接入豆包
 

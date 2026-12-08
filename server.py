@@ -9,7 +9,10 @@ import unicodedata
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit, urlencode
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from concurrent.futures import ThreadPoolExecutor
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -90,9 +93,9 @@ class Material(BaseModel):
 
 class Hit(BaseModel):
     title: str
-    grade: Grade
+    grade: Grade | None
     subject: str
-    semester: Semester
+    semester: Semester | None
     edition: str
     kind: str
     has_answers: bool | None
@@ -100,11 +103,13 @@ class Hit(BaseModel):
     folder: str
     access_code: str
     verified_on: date | None
+    link_status: str = '历史核验'
+    notes: list[str] = Field(default_factory=list)
 
 
 class SearchResult(BaseModel):
-    mode: Literal['demo', 'catalog']
-    status: Literal['ok', 'no_match', 'query_required', 'catalog_unavailable']
+    mode: Literal['demo', 'catalog', 'catalog_plus']
+    status: Literal['ok', 'no_match', 'query_required', 'catalog_unavailable', 'partial']
     results: list[Hit] = Field(default_factory=list)
 
 
@@ -168,6 +173,106 @@ def read_catalog(path: Path) -> list[Material]:
     return materials
 
 
+CATALOG_API = 'https://www.surestar.top/baibao/api/resources'
+QUARK_BASE = 'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/'
+SUBJECTS = {'语文': 'chinese-p', '数学': 'math-p', '英语': 'english-p'}
+
+
+def read_json(url: str, body: dict | None = None) -> dict:
+    headers = {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'}
+    if body is not None:
+        headers.update({'Content-Type': 'application/json', 'Referer': 'https://pan.quark.cn/'})
+    request = Request(url, data=json.dumps(body).encode() if body is not None else None, headers=headers)
+    with urlopen(request, timeout=7) as response:
+        result = json.load(response)
+    if not isinstance(result, dict):
+        raise ValueError('invalid response')
+    return result
+
+
+def check_share(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.hostname != 'pan.quark.cn':
+        return '待核验'
+    match = re.fullmatch(r'/s/([A-Za-z0-9_-]+)/?', parsed.path)
+    if not match:
+        return '待核验'
+    code = dict(parse_qsl(parsed.query)).get('pwd', '')
+    try:
+        token = read_json(QUARK_BASE + 'token?pr=ucpro&fr=pc', {'pwd_id': match[1], 'passcode': code})
+        stoken = (token.get('data') or {}).get('stoken')
+        if not stoken:
+            return '待核验'
+        query = urlencode({'pr': 'ucpro', 'fr': 'pc', 'pwd_id': match[1], 'stoken': stoken,
+                           'pdir_fid': '0', '_page': '1', '_size': '5', '_fetch_total': '1'})
+        detail = read_json(QUARK_BASE + 'detail?' + query)
+        files = (detail.get('data') or {}).get('list')
+        if detail.get('code') == 0 and isinstance(files, list):
+            return '可打开' if files else '无可见文件'
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+        pass
+    return '待核验'
+
+
+def search_online(terms, grade, subject, semester, edition, needs_answers, limit):
+    query = ' '.join(terms)
+    tag = f'grade-{grade}' if grade else 'primary'
+    params = urlencode({'q': query, 'tag': tag, 'sort': 'newest', 'page': 1,
+                        'page_size': 40, 'paginate': 1})
+    data = read_json(CATALOG_API + '?' + params)
+    if not isinstance(data.get('items'), list):
+        raise ValueError('invalid catalog')
+    rows = []
+    for item in data['items']:
+        title = str(item.get('title') or '')
+        text = normalize(title.replace('试卷', '卷'))
+        tags = item.get('tags') or []
+        if not title or not all(term in text for term in terms):
+            continue
+        if subject and SUBJECTS.get(subject) not in tags and subject not in title:
+            continue
+        if grade:
+            g = GRADES[grade - 1]
+            if f'grade-{grade}' not in tags and not any(x in text for x in (f'{g}年级', f'{grade}年级', f'{g}上', f'{g}下')):
+                continue
+        if semester:
+            contrary = '下册' if semester == '上册' else '上册'
+            short = f'{GRADES[grade-1]}{contrary[0]}' if grade else ''
+            if contrary in text or (short and short in text):
+                continue
+        notes = []
+        if semester and semester not in text and not (grade and f'{GRADES[grade-1]}{semester[0]}' in text):
+            notes.append('册次待核')
+        if edition and normalize(edition).removesuffix('版') not in text:
+            if EDITION.search(text):
+                continue
+            notes.append('教材版本待核')
+        answers = not any(x in text for x in ('无答案', '不含答案', '不带答案')) and '答案' in text
+        if needs_answers and not answers:
+            notes.append('答案待核')
+        url = str(item.get('url') or '')
+        try:
+            Material.public_https(url)
+        except (ValueError, TypeError):
+            continue
+        rows.append((title, url, notes, answers))
+        if len(rows) >= 15:
+            break
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        checked = list(pool.map(lambda row: check_share(row[1]), rows))
+    hits = []
+    for (title, url, notes, answers), state in zip(rows, checked):
+        if state == '无可见文件':
+            continue
+        hits.append(Hit(title=title, grade=grade, subject=subject or '未标注', semester=semester,
+                        edition=edition if edition and not any('版本' in n for n in notes) else '未标注',
+                        kind='学习资料', has_answers=True if answers else None, share_url=url,
+                        folder='', access_code='', verified_on=date.today() if state == '可打开' else None,
+                        link_status=state, notes=notes))
+    hits.sort(key=lambda hit: (hit.link_status != '可打开', len(hit.notes)))
+    return hits[:limit]
+
+
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 def search_materials(
     name: Annotated[str, Field(max_length=160)] = '',
@@ -228,7 +333,22 @@ def search_materials(
 
     matches.sort(key=lambda item: (item[0], item[1].verified_on or date.min), reverse=True)
     hits = [Hit.model_validate(row.model_dump()) for _, row in matches[:limit]]
-    return SearchResult(mode=mode, status='ok' if hits else 'no_match', results=hits)
+    if CATALOG_PATH and hits:
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            states = list(pool.map(check_share, (hit.share_url for hit in hits)))
+        hits = [hit.model_copy(update={'link_status': state,
+                                       'verified_on': date.today() if state == '可打开' else hit.verified_on})
+                for hit, state in zip(hits, states) if state != '无可见文件']
+    if CATALOG_PATH and len(hits) < limit and terms:
+        try:
+            remote = search_online(terms, grade, subject, semester, edition, needs_answers, limit)
+            seen = {hit.share_url + hit.title for hit in hits}
+            hits.extend(hit for hit in remote if hit.share_url + hit.title not in seen)
+            mode = 'catalog_plus'
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
+            return SearchResult(mode='catalog_plus', status='partial', results=hits)
+    hits.sort(key=lambda hit: (hit.link_status != '可打开', len(hit.notes)))
+    return SearchResult(mode=mode, status='ok' if hits else 'no_match', results=hits[:limit])
 
 
 mcp_app = server.streamable_http_app()
