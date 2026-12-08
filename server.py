@@ -140,11 +140,15 @@ def parse_name(name: str) -> tuple[int | None, str | None, str | None, str | Non
     semester = re.search(r'[上下]册', phrase)
     subject = re.search(r'语文|数学|英语|科学|道德与法治|信息科技', phrase)
     edition = EDITION.search(phrase)
+    phrase = re.sub(r'(?:不要|不需要|无需|不带|不含|没有|无)(?:参考)?答案(?:的)?', ' ', phrase)
     answers = re.search(r'(?:要|需要|需)?(?:带|含|附|有)(?:参考)?答案(?:的)?|答案版', phrase)
     for match in (grade_match, semester, subject, edition, answers):
         if match:
             phrase = phrase.replace(match[0], ' ', 1)
-    phrase = re.sub(r'(网盘链接|领取链接|下载链接|链接|谢谢|可以吗|吗|资料)[\s，。！？]*$', '', phrase.strip())
+    phrase = phrase.replace('试题', '试卷')
+    phrase = re.sub(r'(?:有没有|有没|求|帮忙|帮我|请问|想要|我想|找一下|找一份|来一份|一份|一套|资料|给我|谢谢|麻烦|可以吗|有没有啊|呀|吗)', ' ', phrase)
+    phrase = re.sub(r'^的(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])的(?=[\u4e00-\u9fff])|(?<![\u4e00-\u9fff])的(?![\u4e00-\u9fff])|(?:的|啊|呢)$', ' ', phrase.strip())
+    phrase = re.sub(r'(网盘链接|领取链接|下载链接|链接)[\s，。！？]*$', '', phrase.strip())
     return (grade, subject[0] if subject else None, semester[0] if semester else None,
             edition[0] if edition else None, bool(answers), phrase)
 
@@ -214,7 +218,7 @@ def check_share(url: str) -> str:
     return '待核验'
 
 
-def search_online(terms, grade, subject, semester, edition, needs_answers, limit):
+def search_online(terms, grade, subject, semester, edition, needs_answers, limit, exclude_answers=False):
     query = ' '.join(terms)
     tag = f'grade-{grade}' if grade else 'primary'
     params = urlencode({'q': query, 'tag': tag, 'sort': 'newest', 'page': 1,
@@ -247,7 +251,12 @@ def search_online(terms, grade, subject, semester, edition, needs_answers, limit
             if EDITION.search(text):
                 continue
             notes.append('教材版本待核')
-        answers = not any(x in text for x in ('无答案', '不含答案', '不带答案')) and '答案' in text
+        explicitly_no_answers = any(x in text for x in ('无答案', '不含答案', '不带答案', '没有答案'))
+        answers = not explicitly_no_answers and '答案' in text
+        if exclude_answers and not explicitly_no_answers:
+            continue
+        if needs_answers and explicitly_no_answers:
+            continue
         if needs_answers and not answers:
             notes.append('答案待核')
         url = str(item.get('url') or '')
@@ -255,18 +264,18 @@ def search_online(terms, grade, subject, semester, edition, needs_answers, limit
             Material.public_https(url)
         except (ValueError, TypeError):
             continue
-        rows.append((title, url, notes, answers))
+        rows.append((title, url, notes, answers, explicitly_no_answers))
         if len(rows) >= 15:
             break
     with ThreadPoolExecutor(max_workers=5) as pool:
         checked = list(pool.map(lambda row: check_share(row[1]), rows))
     hits = []
-    for (title, url, notes, answers), state in zip(rows, checked):
+    for (title, url, notes, answers, explicitly_no_answers), state in zip(rows, checked):
         if state == '无可见文件':
             continue
         hits.append(Hit(title=title, grade=grade, subject=subject or '未标注', semester=semester,
                         edition=edition if edition and not any('版本' in n for n in notes) else '未标注',
-                        kind='学习资料', has_answers=True if answers else None, share_url=url,
+                        kind='学习资料', has_answers=True if answers else (False if explicitly_no_answers else None), share_url=url,
                         folder='', access_code='', verified_on=date.today() if state == '可打开' else None,
                         link_status=state, notes=notes))
     hits.sort(key=lambda hit: (hit.link_status != '可打开', len(hit.notes)))
@@ -282,6 +291,7 @@ def search_materials(
     semester: Semester | None = None,
     edition: str | None = None,
     needs_answers: bool | None = None,
+    exclude_answers: bool = False,
     limit: Annotated[int, Field(ge=1, le=10)] = 5,
 ) -> SearchResult:
     """直接输入资料名称，如“五年级上册人教版数学期末卷（带答案）”，查已有分享。"""
@@ -292,6 +302,9 @@ def search_materials(
     semester = semester or parsed_semester
     edition = edition or parsed_edition
     needs_answers = needs_answers is True or parsed_answers
+    exclude_answers = exclude_answers or bool(re.search(r'(?:不要|不需要|无需|不带|不含|没有|无)(?:参考)?答案', name))
+    if needs_answers and exclude_answers:
+        return SearchResult(mode=mode, status='query_required')
     terms = name_terms(f'{remainder} {keywords}')
     wanted_subject = normalize(subject or '')
     wanted_edition = normalize(edition or '').removesuffix('版')
@@ -321,7 +334,7 @@ def search_materials(
             continue
         if wanted_edition and wanted_edition != normalize(row.edition).removesuffix('版'):
             continue
-        if needs_answers and row.has_answers is not True:
+        if (needs_answers and row.has_answers is not True) or (exclude_answers and row.has_answers is not False):
             continue
         title = normalize(row.title.replace('试卷', '卷'))
         searchable = ' '.join(normalize(part.replace('试卷', '卷'))
@@ -340,12 +353,12 @@ def search_materials(
                 for hit, state in zip(hits, states) if state != '无可见文件']
     if len(hits) < limit and terms:
         try:
-            remote = search_online(terms, grade, subject, semester, edition, needs_answers, limit)
+            remote = search_online(terms, grade, subject, semester, edition, needs_answers, limit, exclude_answers)
             seen = {hit.share_url + hit.title for hit in hits}
             hits.extend(hit for hit in remote if hit.share_url + hit.title not in seen)
             if not hits and terms == ['计算题']:
                 for alternative in ('计算', '口算'):
-                    remote = search_online([alternative], grade, subject, semester, edition, needs_answers, limit)
+                    remote = search_online([alternative], grade, subject, semester, edition, needs_answers, limit, exclude_answers)
                     if remote:
                         hits.extend(hit.model_copy(update={'notes': [*hit.notes, '相关资料，需确认是否符合计算题需求']}) for hit in remote)
                         break
