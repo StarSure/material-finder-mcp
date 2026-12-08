@@ -295,7 +295,7 @@ def search_materials(
     terms = name_terms(f'{remainder} {keywords}')
     wanted_subject = normalize(subject or '')
     wanted_edition = normalize(edition or '').removesuffix('版')
-    if not any((terms, grade, wanted_subject, semester, wanted_edition)):
+    if not terms:
         return SearchResult(mode=mode, status='query_required')
 
     try:
@@ -343,6 +343,12 @@ def search_materials(
             remote = search_online(terms, grade, subject, semester, edition, needs_answers, limit)
             seen = {hit.share_url + hit.title for hit in hits}
             hits.extend(hit for hit in remote if hit.share_url + hit.title not in seen)
+            if not hits and terms == ['计算题']:
+                for alternative in ('计算', '口算'):
+                    remote = search_online([alternative], grade, subject, semester, edition, needs_answers, limit)
+                    if remote:
+                        hits.extend(hit.model_copy(update={'notes': [*hit.notes, '相关资料，需确认是否符合计算题需求']}) for hit in remote)
+                        break
             mode = 'catalog_plus'
         except (HTTPError, URLError, TimeoutError, OSError, ValueError):
             return SearchResult(mode='catalog_plus', status='partial', results=hits)
