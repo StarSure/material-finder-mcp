@@ -285,7 +285,7 @@ def search_materials(
     limit: Annotated[int, Field(ge=1, le=10)] = 5,
 ) -> SearchResult:
     """直接输入资料名称，如“五年级上册人教版数学期末卷（带答案）”，查已有分享。"""
-    mode = 'catalog' if CATALOG_PATH else 'demo'
+    mode = 'catalog' if CATALOG_PATH else 'catalog_plus'
     parsed_grade, parsed_subject, parsed_semester, parsed_edition, parsed_answers, remainder = parse_name(name)
     grade = grade or parsed_grade
     subject = subject or parsed_subject
@@ -298,9 +298,8 @@ def search_materials(
     if not any((terms, grade, wanted_subject, semester, wanted_edition)):
         return SearchResult(mode=mode, status='query_required')
 
-    path = CATALOG_PATH or HERE / 'catalog.example.json'
     try:
-        materials = read_catalog(path)
+        materials = read_catalog(CATALOG_PATH) if CATALOG_PATH else []
     except (OSError, ValueError) as exc:
         LOG.error('无法读取资料目录 (%s)', type(exc).__name__)
         return SearchResult(mode=mode, status='catalog_unavailable')
@@ -339,7 +338,7 @@ def search_materials(
         hits = [hit.model_copy(update={'link_status': state,
                                        'verified_on': date.today() if state == '可打开' else hit.verified_on})
                 for hit, state in zip(hits, states) if state != '无可见文件']
-    if CATALOG_PATH and len(hits) < limit and terms:
+    if len(hits) < limit and terms:
         try:
             remote = search_online(terms, grade, subject, semester, edition, needs_answers, limit)
             seen = {hit.share_url + hit.title for hit in hits}

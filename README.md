@@ -13,7 +13,7 @@ python3 -m venv .venv
 .venv/bin/python server.py
 ```
 
-服务地址为 `http://127.0.0.1:8765/mcp`，传输方式为 Streamable HTTP。默认使用示例目录，示例链接仅用来演示工具调用。
+服务地址为 `http://127.0.0.1:8765/mcp`，传输方式为 Streamable HTTP。默认搜索在线资料目录。示例文件用于说明自有目录的格式。
 
 工具 `search_materials` 接收一个名称字符串。
 
